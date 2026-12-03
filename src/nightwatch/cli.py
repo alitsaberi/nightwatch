@@ -8,7 +8,14 @@ from typing import Literal
 import typer
 
 from nightwatch import __version__
-from nightwatch.config import DEFAULT_WU_SLEEP_MODEL, WU_SLEEP_MODELS, WuSleepModel
+from nightwatch.config import (
+    DEFAULT_WU_SLEEP_MODEL,
+    WU_SLEEP_MODELS,
+    AnalysisConfig,
+    RecordingFormat,
+    WuSleepModel,
+    build_views_from_cli,
+)
 
 app = typer.Typer(
     name="nightwatch",
@@ -48,46 +55,52 @@ def main(
 
 
 @app.command("inspect")
-def inspect_recording(
-    recording: Path = typer.Argument(..., help="ZMax directory or EDF file."),
-    format: Literal["zmax", "edf"] = typer.Option("zmax", help="Input recording format."),
+def inspect_recording_cmd(
+    recording: Path = typer.Argument(..., help="Recording path (dir or file)."),
+    format: RecordingFormat = typer.Option("zmax", help="Input recording format."),
 ) -> None:
-    """List channel names for one recording."""
-    from nightwatch.config import AnalysisConfig
-    from nightwatch.load import load_recording
+    """List channel names / metadata without always fully loading arrays."""
+    from nightwatch.load import inspect_recording
 
     if not recording.exists():
         _fail(f"Recording path does not exist: {recording}")
 
-    config = AnalysisConfig(recording_path=recording, format=format)
     try:
-        loaded = load_recording(config)
+        info = inspect_recording(recording, format)
     except (FileNotFoundError, NotADirectoryError, IsADirectoryError, ValueError) as exc:
         _fail(str(exc))
 
-    typer.echo(f"Format: {format}")
-    typer.echo(f"Path: {recording}")
-    typer.echo(f"Sample rate: {loaded.timeseries.sample_rate} Hz")
-    typer.echo(f"Samples: {loaded.timeseries.n_samples}")
+    typer.echo(f"Format: {info.format}")
+    typer.echo(f"Path: {info.path}")
+    if info.sample_rate_hz is not None:
+        typer.echo(f"Sample rate: {info.sample_rate_hz} Hz")
+    if info.n_samples is not None:
+        typer.echo(f"Samples: {info.n_samples}")
+    if info.duration_seconds is not None:
+        typer.echo(f"Duration: {info.duration_seconds / 3600:.2f} h")
     typer.echo("Channels:")
-    for name in loaded.timeseries.channel_names:
+    for name in info.channel_names:
         typer.echo(f"  {name}")
 
 
 @app.command("run")
 def run(
-    recording: Path = typer.Argument(..., help="Path to the recording (ZMax directory or EDF file)."),
-    format: Literal["zmax", "edf"] = typer.Option("zmax", help="Input recording format."),
+    recording: Path = typer.Argument(..., help="Path to the recording."),
+    format: RecordingFormat = typer.Option("zmax", help="Input recording format."),
     model: Path | None = typer.Option(
         None,
         help=(
-            "WU-Sleep model directory: a strategy SavedModel dir, or a parent "
-            "model/ root containing ft-am/, ft-noam/, tfs-am/, dt/."
+            "Optional sleep model directory override (SavedModel dir or parent "
+            "model/ root). When omitted, Nightwatch uses a local wu-sleep tree or "
+            "downloads dt / ft-am into ~/.cache/nightwatch/wu-sleep/model/."
         ),
     ),
     sleep_model: WuSleepModel = typer.Option(
         DEFAULT_WU_SLEEP_MODEL,
-        help=f"WU-Sleep strategy when --model is a parent model/ root. One of: {', '.join(WU_SLEEP_MODELS)}.",
+        help=(
+            "Sleep model: dt (U-Sleep EEG) or ft-am (WU-Sleep). "
+            f"One of: {', '.join(WU_SLEEP_MODELS)}."
+        ),
     ),
     edge_minutes: float = typer.Option(30.0, help="Minutes at start/end for eye-movement detection."),
     usability_model: Literal["lite", "lite_binary"] = typer.Option(
@@ -97,6 +110,10 @@ def run(
     eye_movement_pattern: str = typer.Option(
         r"^(?!.*([LR])\1)[LR]{3,}$",
         help="Regex that eye-movement sequence labels must fully match.",
+    ),
+    load_channels: str | None = typer.Option(
+        None,
+        help="Comma-separated channels to load (saves RAM).",
     ),
     raw_channels: str | None = typer.Option(
         None,
@@ -114,21 +131,54 @@ def run(
         None,
         help="Comma-separated EEG channels for artifact detection.",
     ),
-    movement: str | None = typer.Option(None, help="Movement channel for artifact detection."),
+    movement: str | None = typer.Option(
+        None,
+        help=(
+            "Optional precomputed movement channel for artifacts when no ACC triad "
+            "is present. Otherwise Nightwatch uses ACC_X/Y/Z (or NextSense ACC_L_*) "
+            "and derives magnitude automatically."
+        ),
+    ),
     eye_left: str | None = typer.Option(None, help="Left channel for eye-movement detection."),
     eye_right: str | None = typer.Option(None, help="Right channel for eye-movement detection."),
+    resample_hz: float | None = typer.Option(
+        None, help="Optional resample rate (Hz) for raw/spectrogram views."
+    ),
+    filter_low: float | None = typer.Option(
+        None,
+        help=(
+            "Optional low cutoff (Hz) for raw/spectrogram views. "
+            "Alone → highpass; with high → bandpass if low<high, else bandstop."
+        ),
+    ),
+    filter_high: float | None = typer.Option(
+        None,
+        help=(
+            "Optional high cutoff (Hz) for raw/spectrogram views. "
+            "Alone → lowpass; with low → bandpass if low<high, else bandstop."
+        ),
+    ),
+    filter_method: str = typer.Option(
+        "fir",
+        help="Filter method for raw/spectrogram views: fir or iir.",
+    ),
+    filter_order: int = typer.Option(
+        4,
+        help="IIR Butterworth order (ignored for fir).",
+    ),
     output: Path = typer.Option(Path("report.html"), help="Output HTML report path."),
 ) -> None:
     """Analyze a recording and write an HTML report.
 
-    ZMax with no view flags enables the full default suite. EDF with no view
-    flags writes a recording-info-only report.
+    ZMax with no view flags enables the full default suite. Other formats with
+    no view flags write a recording-info-only report.
     """
     import matplotlib
 
     matplotlib.use("Agg")
 
-    from nightwatch.config import AnalysisConfig
+    from nightwatch.config import PreprocessSpec
+    from nightwatch.load import load_recording
     from nightwatch.metrics import compute_metrics
     from nightwatch.pipeline import run_analysis
     from nightwatch.plots import build_plots
@@ -139,15 +189,37 @@ def run(
     if model is not None and not model.exists():
         _fail(f"Sleep-scoring model path not found: {model}")
 
-    config = AnalysisConfig(
+    load_config = AnalysisConfig(
         recording_path=recording,
         format=format,
+        load_channels=_parse_channel_list(load_channels) or None,
         model_path=model,
-        sleep_model=sleep_model,
-        edge_minutes=edge_minutes,
-        usability_model=usability_model,
-        eye_movement_pattern=eye_movement_pattern,
         output_path=output,
+    )
+
+    try:
+        loaded = load_recording(load_config)
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError, ValueError) as exc:
+        _fail(str(exc))
+
+    if filter_method not in ("fir", "iir"):
+        _fail("filter_method must be 'fir' or 'iir'")
+    if filter_order < 1:
+        _fail("filter_order must be >= 1")
+
+    raw_preprocess = None
+    if resample_hz is not None or filter_low is not None or filter_high is not None:
+        raw_preprocess = PreprocessSpec(
+            resample_hz=resample_hz,
+            filter_low_hz=filter_low,
+            filter_high_hz=filter_high,
+            filter_method=filter_method,  # type: ignore[arg-type]
+            filter_order=filter_order,
+        )
+
+    views = build_views_from_cli(
+        format_name=format,
+        channel_names=loaded.timeseries.channel_names,
         raw_channels=_parse_channel_list(raw_channels),
         spectrogram_channels=_parse_channel_list(spectrogram_channels),
         sleep_channels=_parse_channel_list(sleep_channels),
@@ -155,10 +227,16 @@ def run(
         movement_channel=movement,
         eye_left=eye_left,
         eye_right=eye_right,
+        edge_minutes=edge_minutes,
+        eye_movement_pattern=eye_movement_pattern,
+        sleep_model=sleep_model,
+        usability_model=usability_model,
+        raw_preprocess=raw_preprocess,
     )
+    config = load_config.model_copy(update={"views": views})
 
     try:
-        result = run_analysis(config)
+        result = run_analysis(config, loaded=loaded)
     except FileNotFoundError as exc:
         _fail(str(exc))
     except ValueError as exc:
