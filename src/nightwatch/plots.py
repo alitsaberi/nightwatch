@@ -104,6 +104,84 @@ def _downsample_series(
     return times_h[::step], values[::step]
 
 
+def _mask_time_range(
+    times: np.ndarray,
+    x_range: tuple[float, float] | None,
+) -> np.ndarray:
+    """Boolean mask for an inclusive x-axis window; all-true when range is None."""
+    if x_range is None:
+        return np.ones(times.shape, dtype=bool)
+    x0, x1 = (float(x_range[0]), float(x_range[1])) if x_range[0] <= x_range[1] else (
+        float(x_range[1]),
+        float(x_range[0]),
+    )
+    return (times >= x0) & (times <= x1)
+
+
+def parse_plotly_box_x_range(event: object) -> tuple[float, float] | None:
+    """Extract an x-axis range from a Streamlit ``st.plotly_chart`` selection event."""
+    if event is None:
+        return None
+    selection = event.get("selection") if isinstance(event, dict) else getattr(event, "selection", None)
+    if selection is None:
+        return None
+    boxes = selection.get("box") if isinstance(selection, dict) else getattr(selection, "box", None)
+    points = selection.get("points") if isinstance(selection, dict) else getattr(selection, "points", None)
+
+    def _pair_from_values(values: object) -> tuple[float, float] | None:
+        if values is None:
+            return None
+        try:
+            seq = list(values)
+        except TypeError:
+            return None
+        if len(seq) < 2:
+            return None
+        try:
+            a = float(seq[0])
+            b = float(seq[1])
+        except (TypeError, ValueError):
+            return None
+        return (a, b) if a <= b else (b, a)
+
+    for box in boxes or []:
+        if not isinstance(box, dict):
+            # AttributeDictionary-like
+            box = dict(box) if hasattr(box, "items") else None
+            if box is None:
+                continue
+        for key in ("x", "xaxis.range", "x0"):
+            if key == "x0" and "x0" in box and "x1" in box:
+                pair = _pair_from_values([box["x0"], box["x1"]])
+                if pair is not None:
+                    return pair
+            elif key in box:
+                pair = _pair_from_values(box[key])
+                if pair is not None:
+                    return pair
+        range_obj = box.get("range")
+        if isinstance(range_obj, dict) and "x" in range_obj:
+            pair = _pair_from_values(range_obj["x"])
+            if pair is not None:
+                return pair
+
+    xs: list[float] = []
+    for point in points or []:
+        if isinstance(point, dict) and "x" in point:
+            try:
+                xs.append(float(point["x"]))
+            except (TypeError, ValueError):
+                continue
+        elif hasattr(point, "get"):
+            try:
+                xs.append(float(point.get("x")))  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                continue
+    if len(xs) >= 2:
+        return float(min(xs)), float(max(xs))
+    return None
+
+
 def _stage_y_map(labels: tuple[str, ...] | list[str]) -> dict[str, int]:
     present = {str(label) for label in labels}
     ordered = [stage for stage in HYPNOGRAM_STAGE_ORDER if stage in present]
@@ -1016,8 +1094,14 @@ def plotly_raw_traces(
     *,
     t0_ns: float | None = None,
     duration_h: float | None = None,
+    x_range: tuple[float, float] | None = None,
+    max_points: int = MAX_SIGNAL_PLOT_POINTS,
 ) -> object:
-    """Interactive stacked raw traces."""
+    """Interactive stacked raw traces.
+
+    Overview traces are stride-downsampled for performance. Pass ``x_range``
+    (hours) to reload only that window — short spans stay at native rate.
+    """
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
 
@@ -1025,31 +1109,37 @@ def plotly_raw_traces(
     fig = make_subplots(rows=n, cols=1, shared_xaxes=True, vertical_spacing=0.03)
     origin = float(recording.timestamps[0] if t0_ns is None else t0_ns)
     times_h = _time_axis_hours(recording.timestamps, t0_ns=origin)
+    mask = _mask_time_range(times_h, x_range)
 
     for row, channel in enumerate(channels, start=1):
         if channel not in recording.channel_index_map:
             continue
         idx = recording.channel_index_map[channel]
         signal = np.asarray(recording.values[:, idx]).squeeze()
-        plot_times, plot_signal = _downsample_series(times_h, signal)
+        plot_times, plot_signal = _downsample_series(
+            times_h[mask], signal[mask], max_points=max_points
+        )
         fig.add_trace(
             go.Scattergl(
                 x=plot_times,
                 y=plot_signal,
                 mode="lines",
                 name=channel,
-                line={"width": 0.7, "color": "#111111"},
+                line={"width": 0.7 if x_range is None else 1.1, "color": "#111111"},
             ),
             row=row,
             col=1,
         )
         fig.update_yaxes(title_text=channel, row=row, col=1)
 
-    if duration_h is not None and duration_h > 0:
+    if x_range is not None:
+        fig.update_xaxes(range=[float(x_range[0]), float(x_range[1])])
+    elif duration_h is not None and duration_h > 0:
         fig.update_xaxes(range=[0.0, duration_h])
     fig.update_layout(
         **_plotly_layout(height=max(280, 160 * n)),
         showlegend=False,
+        dragmode="select",
     )
     fig.update_xaxes(title_text="Time (h)", row=n, col=1)
     return fig
@@ -1268,6 +1358,8 @@ def _plotly_add_eye_window(
     right_channel: str,
     legend: bool,
     name_suffix: str = "",
+    x_range: tuple[float, float] | None = None,
+    max_points: int = 20_000,
 ) -> None:
     import plotly.graph_objects as go
 
@@ -1277,6 +1369,7 @@ def _plotly_add_eye_window(
         return
     origin_ns = float(raw_window.timestamps[0])
     times_s = (window.timestamps.astype(np.float64) - origin_ns) / 1e9
+    mask = _mask_time_range(times_s, x_range)
     for channel, color in (
         (left_channel, "#2563eb"),
         (right_channel, "#ea580c"),
@@ -1285,7 +1378,9 @@ def _plotly_add_eye_window(
             continue
         idx = window.channel_index_map[channel]
         signal = np.asarray(window.values[:, idx]).squeeze()
-        t_plot, y_plot = _downsample_series(times_s, signal, max_points=20_000)
+        t_plot, y_plot = _downsample_series(
+            times_s[mask], signal[mask], max_points=max_points
+        )
         name = f"{channel}{name_suffix}" if name_suffix else channel
         fig.add_trace(
             go.Scattergl(
@@ -1293,7 +1388,7 @@ def _plotly_add_eye_window(
                 y=y_plot,
                 mode="lines",
                 name=name,
-                line={"width": 0.8, "color": color},
+                line={"width": 0.8 if x_range is None else 1.2, "color": color},
                 showlegend=legend,
             ),
             row=row,
@@ -1335,6 +1430,8 @@ def plotly_eye_movement_window(
     left_channel: str,
     right_channel: str,
     title: str = "Selected window",
+    x_range: tuple[float, float] | None = None,
+    max_points: int = 20_000,
 ) -> object:
     """Interactive selected-window eye-movement plot with highlighted detections."""
     from plotly.subplots import make_subplots
@@ -1347,10 +1444,14 @@ def plotly_eye_movement_window(
         left_channel=left_channel,
         right_channel=right_channel,
         legend=True,
+        x_range=x_range,
+        max_points=max_points,
     )
+    if x_range is not None:
+        fig.update_xaxes(range=[float(x_range[0]), float(x_range[1])], row=1, col=1)
     layout = _plotly_layout(x_title="", height=360)
     layout["margin"] = {**layout["margin"], "t": 56}
-    fig.update_layout(**layout, legend=_plotly_eye_legend())
+    fig.update_layout(**layout, legend=_plotly_eye_legend(), dragmode="select")
     return fig
 
 

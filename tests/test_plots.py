@@ -17,11 +17,13 @@ from nightwatch.pipeline import AnalysisResult, EdgeEyeMovementResult, ViewResul
 from nightwatch.plots import (
     build_plotly_plots,
     build_plots,
+    parse_plotly_box_x_range,
     plot_hypnodensity,
     plot_hypnogram,
     plot_raw_traces,
     plot_spectrogram,
     plotly_eye_movement_detail,
+    plotly_raw_traces,
 )
 from tests.conftest_helpers import make_full_result, make_recording
 
@@ -179,6 +181,42 @@ def test_eye_movement_plot_includes_zoom_panels_for_matches() -> None:
     assert any("RLR" in t for t in titles)
     assert len(visible) == 4
     plt_close(fig)
+
+
+def test_parse_plotly_box_x_range_from_box_and_points() -> None:
+    assert parse_plotly_box_x_range({"selection": {"box": [{"x": [2.0, 0.5]}], "points": []}}) == (
+        0.5,
+        2.0,
+    )
+    assert parse_plotly_box_x_range(
+        {"selection": {"box": [{"range": {"x": [1.0, 3.0]}}], "points": []}}
+    ) == (1.0, 3.0)
+    assert parse_plotly_box_x_range(
+        {
+            "selection": {
+                "box": [],
+                "points": [{"x": 1.25}, {"x": 1.75}, {"x": 1.5}],
+            }
+        }
+    ) == (1.25, 1.75)
+    assert parse_plotly_box_x_range({"selection": {"box": [], "points": []}}) is None
+
+
+def test_plotly_raw_traces_zoom_keeps_full_rate_for_short_window() -> None:
+    # Long enough that the overview must downsample.
+    recording = make_recording(n=256 * 600)  # 10 minutes @ 256 Hz
+    overview = plotly_raw_traces(recording, ["EEG_L"], duration_h=10 / 60)
+    assert len(overview.data[0].x) < recording.n_samples
+
+    # ~30 s window stays under the downsample cap → native rate.
+    zoomed = plotly_raw_traces(
+        recording,
+        ["EEG_L"],
+        duration_h=10 / 60,
+        x_range=(0.01, 0.01 + 30 / 3600),
+    )
+    assert len(zoomed.data[0].x) == pytest.approx(256 * 30, abs=2)
+    assert list(zoomed.layout.xaxis.range) == pytest.approx([0.01, 0.01 + 30 / 3600])
 
 
 def test_plotly_eye_movement_detail_keeps_full_rate_points() -> None:
