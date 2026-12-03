@@ -15,6 +15,7 @@ from nightwatch.pipeline import USABILITY_EPOCH_NS
 if TYPE_CHECKING:
     from somnio.data.annotations import Event
 
+    from nightwatch.config import SpectrogramSpec
     from nightwatch.pipeline import AnalysisResult, EdgeEyeMovementResult
 
 # Match wu-sleep / U-Time evaluation palette (utime.evaluation.plotting.STAGE_COLORS).
@@ -62,6 +63,28 @@ def _recording_time_span(recording: object) -> tuple[int, float | None]:
     else:
         duration_h = (float(recording.timestamps[-1]) - float(t0_ns)) / NS_PER_HOUR
     return t0_ns, duration_h
+
+
+def _view_plot_time_span(
+    view_result: object,
+    recording: object,
+) -> tuple[int, float | None]:
+    """Time origin and axis span for one view's plots.
+
+    Full-recording windows keep the shared recording axis. Windowed views use the
+    plotted slice so the x-axis matches the selected window (not empty padding).
+    """
+    view = getattr(view_result, "view", None)
+    window = getattr(view, "window", None)
+    mode = getattr(window, "mode", "full")
+    if mode == "full":
+        return _recording_time_span(recording)
+
+    for attr in ("recording_slice", "hypnodensity", "usability_scores"):
+        ts = getattr(view_result, attr, None)
+        if ts is not None and getattr(ts, "n_samples", 0) > 0:
+            return _recording_time_span(ts)
+    return _recording_time_span(recording)
 
 
 def _apply_shared_xlim(ax: plt.Axes, duration_h: float | None) -> None:
@@ -331,39 +354,60 @@ def plot_sleep_scoring(
     return fig
 
 
+def _resolve_spectrogram_spec(spec: SpectrogramSpec | None) -> SpectrogramSpec:
+    from nightwatch.config import SpectrogramSpec as Spec
+
+    return spec if spec is not None else Spec()
+
+
+def _compute_spectrogram(
+    signal_data: np.ndarray,
+    fs: float,
+    *,
+    spec: SpectrogramSpec | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Return (frequencies_hz, times_s, power_db) or None if the signal is too short."""
+    options = _resolve_spectrogram_spec(spec)
+    nperseg = min(int(options.window_size_s * fs), signal_data.size)
+    if nperseg < 2:
+        return None
+    noverlap = int(options.overlap * nperseg)
+    frequencies, times, power = spectrogram(
+        signal_data,
+        fs=fs,
+        nperseg=nperseg,
+        noverlap=noverlap,
+        window="hann",
+        scaling="density",
+    )
+    power_db = 10.0 * np.log10(power + np.finfo(float).eps)
+    freq_mask = np.logical_and(
+        frequencies >= options.min_frequency_hz,
+        frequencies <= options.max_frequency_hz,
+    )
+    return frequencies[freq_mask], times, power_db[freq_mask, :]
+
+
 def _draw_spectrogram(
     ax: plt.Axes,
     signal_data: np.ndarray,
     fs: float,
     *,
     duration_h: float | None,
+    spec: SpectrogramSpec | None = None,
 ) -> None:
-    window_size_s = 4.0
-    min_frequency_hz = 0.0
-    max_frequency_hz = 30.0
-    nperseg = min(int(window_size_s * fs), signal_data.size)
-    if nperseg < 2:
+    options = _resolve_spectrogram_spec(spec)
+    computed = _compute_spectrogram(signal_data, fs, spec=options)
+    if computed is None:
         ax.text(0.5, 0.5, "Recording too short", ha="center", va="center", transform=ax.transAxes)
         return
 
-    frequencies, times, power = spectrogram(
-        signal_data,
-        fs=fs,
-        nperseg=nperseg,
-        noverlap=0,
-        window="hann",
-        scaling="density",
-    )
-    power_db = 10.0 * np.log10(power + np.finfo(float).eps)
-    freq_mask = np.logical_and(frequencies >= min_frequency_hz, frequencies <= max_frequency_hz)
-    frequencies = frequencies[freq_mask]
-    power_db = power_db[freq_mask, :]
-
+    frequencies, times, power_db = computed
     extent = (
         times[0] / 3600.0,
         times[-1] / 3600.0,
-        float(frequencies[0]) if frequencies.size else min_frequency_hz,
-        float(frequencies[-1]) if frequencies.size else max_frequency_hz,
+        float(frequencies[0]) if frequencies.size else options.min_frequency_hz,
+        float(frequencies[-1]) if frequencies.size else options.max_frequency_hz,
     )
     ax.imshow(
         power_db,
@@ -372,7 +416,7 @@ def _draw_spectrogram(
         extent=extent,
         cmap="RdBu_r",
     )
-    ax.set_ylim(min_frequency_hz, max_frequency_hz)
+    ax.set_ylim(options.min_frequency_hz, options.max_frequency_hz)
     _apply_shared_xlim(ax, duration_h)
 
 
@@ -429,6 +473,7 @@ def plot_spectrogram(
     *,
     t0_ns: float | None = None,
     duration_h: float | None = None,
+    spec: SpectrogramSpec | None = None,
 ) -> Figure:
     """Spectrogram for a single channel."""
     fig = _figure(figsize=(12, 3.5))
@@ -447,7 +492,13 @@ def plot_spectrogram(
 
     idx = recording.channel_index_map[channel]
     signal = np.asarray(recording.values[:, idx]).squeeze()
-    _draw_spectrogram(ax, signal, float(recording.sample_rate), duration_h=duration_h)
+    _draw_spectrogram(
+        ax,
+        signal,
+        float(recording.sample_rate),
+        duration_h=duration_h,
+        spec=spec,
+    )
     ax.set_ylabel("Hz")
     ax.set_xlabel("Time (h)")
     ax.set_title(f"Spectrogram — {channel}")
@@ -500,20 +551,45 @@ MATCH_HIGHLIGHT_COLOR = "#dc2626"
 ZOOM_FACE_COLOR = "#f8fafc"
 
 
+def _edge_plot_window(edge: EdgeEyeMovementResult) -> object:
+    """Prefer bandpass-filtered EOG when detection ran with preprocess=True."""
+    processed = getattr(edge, "processed", None)
+    return processed if processed is not None else edge.window
+
+
 def _edge_channel_signals(
     edge: EdgeEyeMovementResult,
     left_channel: str,
     right_channel: str,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    window = edge.window
+    window = _edge_plot_window(edge)
     if window.sample_rate is None or window.n_samples == 0:
         return None
     if left_channel not in window.channel_index_map or right_channel not in window.channel_index_map:
         return None
-    times_s = (window.timestamps.astype(np.float64) - window.timestamps[0]) / 1e9
+    # Align event onsets to the raw window clock even when plotting processed.
+    origin_ns = float(edge.window.timestamps[0])
+    times_s = (window.timestamps.astype(np.float64) - origin_ns) / 1e9
     left = np.asarray(window.values[:, window.channel_index_map[left_channel]]).squeeze()
     right = np.asarray(window.values[:, window.channel_index_map[right_channel]]).squeeze()
     return times_s, left, right
+
+
+def _trace_legend(ax: plt.Axes) -> None:
+    """Horizontal legend above the axes — same placement as sleep / spectrogram."""
+    handles, legend_labels = ax.get_legend_handles_labels()
+    if not handles:
+        return
+    ax.legend(
+        handles,
+        legend_labels,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.01),
+        borderaxespad=0.0,
+        fontsize="small",
+        frameon=False,
+        ncol=len(legend_labels),
+    )
 
 
 def _signal_ylim(*series: np.ndarray, margin: float = 0.12) -> tuple[float, float]:
@@ -608,9 +684,9 @@ def _plot_edge_overview(
     section_title: str,
 ) -> None:
     signals = _edge_channel_signals(edge, left_channel, right_channel)
-    ax.set_title(section_title, fontsize=11, fontweight="bold", color="#0f172a", pad=8)
+    ax.set_title(section_title, fontsize=11, fontweight="bold", color="#0f172a", pad=28)
     if signals is None:
-        ax.text(0.5, 0.5, "No edge-window data", ha="center", va="center", transform=ax.transAxes)
+        ax.text(0.5, 0.5, "No window data", ha="center", va="center", transform=ax.transAxes)
         _style_trace_axis(ax)
         return
 
@@ -653,7 +729,7 @@ def _plot_edge_overview(
     ax.set_ylabel("µV", fontsize=9)
     ax.set_xlabel("Time (s)", fontsize=9)
     _style_trace_axis(ax, zoom=False)
-    ax.legend(loc="upper right", fontsize=8, frameon=False, ncols=3)
+    _trace_legend(ax)
 
 
 def _plot_sequence_zoom(
@@ -828,7 +904,7 @@ def plot_eye_movements(
         fig,
         outer[0],
         edge_start,
-        section_title="First edge window",
+        section_title="Start of recording",
         left_channel=left_channel,
         right_channel=right_channel,
     )
@@ -836,7 +912,7 @@ def plot_eye_movements(
         fig,
         outer[1],
         edge_end,
-        section_title="Last edge window",
+        section_title="End of recording",
         left_channel=left_channel,
         right_channel=right_channel,
     )
@@ -847,58 +923,605 @@ def plot_eye_movements(
 def build_plots(result: AnalysisResult) -> dict[str, Figure]:
     """Build enabled view figures from an analysis result.
 
-    Full-recording plots share the recording start as time origin and the same
-    x-axis span so they line up when compared visually.
+    Full-recording views share the recording time axis. Windowed views use the
+    plotted slice span so the axis matches the selected window. Keys are view ids
+    (with channel suffixes for spectrograms).
     """
-    config = result.config
-    t0_ns, duration_h = _recording_time_span(result.recording)
     plots: dict[str, Figure] = {}
+    usability_for_overlay = result.usability_scores
 
-    if config.raw_channels:
-        plots["raw_traces"] = plot_raw_traces(
-            result.recording,
-            list(config.raw_channels),
-            t0_ns=t0_ns,
-            duration_h=duration_h,
-            usability_scores=result.usability_scores,
+    for view_id, view_result in result.views.items():
+        view = view_result.view
+        t0_ns, duration_h = _view_plot_time_span(view_result, result.recording)
+        if view.kind == "raw" and view_result.recording_slice is not None:
+            plots[view_id] = plot_raw_traces(
+                view_result.recording_slice,
+                list(view.channels),
+                t0_ns=t0_ns,
+                duration_h=duration_h,
+                usability_scores=usability_for_overlay,
+            )
+        elif view.kind == "spectrogram" and view_result.recording_slice is not None:
+            for channel in view.channels:
+                plots[f"{view_id}_{channel}"] = plot_spectrogram(
+                    view_result.recording_slice,
+                    channel,
+                    t0_ns=t0_ns,
+                    duration_h=duration_h,
+                    spec=view.spectrogram,
+                )
+        elif view.kind == "artifacts" and view_result.usability_scores is not None:
+            plots[view_id] = plot_artifact_timeline(
+                view_result.usability_scores,
+                view.usability_model or "lite",
+                t0_ns=t0_ns,
+                duration_h=duration_h,
+            )
+        elif (
+            view.kind == "sleep"
+            and view_result.hypnodensity is not None
+            and view_result.hypnogram is not None
+        ):
+            plots[view_id] = plot_sleep_scoring(
+                view_result.hypnodensity,
+                view_result.hypnogram,
+                t0_ns=t0_ns,
+                duration_h=duration_h,
+                usability_scores=usability_for_overlay,
+            )
+        elif view.kind == "eye_movement" and view_result.eye_movements:
+            edges = {e.edge: e for e in view_result.eye_movements}
+            left = view.channels[0]
+            right = view.channels[1] if len(view.channels) > 1 else view.channels[0]
+            if "start" in edges and "end" in edges:
+                plots[view_id] = plot_eye_movements(
+                    edges["start"],
+                    edges["end"],
+                    left_channel=left,
+                    right_channel=right,
+                )
+            else:
+                only = view_result.eye_movements[0]
+                fig = _figure(figsize=(12, 3.6))
+                _plot_edge_overview(
+                    fig.gca(),
+                    only,
+                    left_channel=left,
+                    right_channel=right,
+                    section_title="Selected window",
+                )
+                fig.tight_layout()
+                plots[view_id] = fig
+
+    return plots
+
+
+def _plotly_layout(*, x_title: str = "Time (h)", height: int | None = None) -> dict:
+    """Shared Plotly layout. Titles are omitted — Streamlit renders section headings."""
+    layout: dict = {
+        "title": {"text": ""},
+        "margin": {"l": 60, "r": 20, "t": 28, "b": 40},
+        "hovermode": "x unified",
+        "xaxis": {"title": x_title, "rangeslider": {"visible": False}},
+        "template": "plotly_white",
+    }
+    if height is not None:
+        layout["height"] = height
+    return layout
+
+
+def plotly_raw_traces(
+    recording: object,
+    channels: list[str],
+    *,
+    t0_ns: float | None = None,
+    duration_h: float | None = None,
+) -> object:
+    """Interactive stacked raw traces."""
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    n = max(1, len(channels))
+    fig = make_subplots(rows=n, cols=1, shared_xaxes=True, vertical_spacing=0.03)
+    origin = float(recording.timestamps[0] if t0_ns is None else t0_ns)
+    times_h = _time_axis_hours(recording.timestamps, t0_ns=origin)
+
+    for row, channel in enumerate(channels, start=1):
+        if channel not in recording.channel_index_map:
+            continue
+        idx = recording.channel_index_map[channel]
+        signal = np.asarray(recording.values[:, idx]).squeeze()
+        plot_times, plot_signal = _downsample_series(times_h, signal)
+        fig.add_trace(
+            go.Scattergl(
+                x=plot_times,
+                y=plot_signal,
+                mode="lines",
+                name=channel,
+                line={"width": 0.7, "color": "#111111"},
+            ),
+            row=row,
+            col=1,
+        )
+        fig.update_yaxes(title_text=channel, row=row, col=1)
+
+    if duration_h is not None and duration_h > 0:
+        fig.update_xaxes(range=[0.0, duration_h])
+    fig.update_layout(
+        **_plotly_layout(height=max(280, 160 * n)),
+        showlegend=False,
+    )
+    fig.update_xaxes(title_text="Time (h)", row=n, col=1)
+    return fig
+
+
+def plotly_spectrogram(
+    recording: object,
+    channel: str,
+    *,
+    duration_h: float | None = None,
+    spec: SpectrogramSpec | None = None,
+) -> object:
+    """Interactive spectrogram heatmap."""
+    import plotly.graph_objects as go
+
+    options = _resolve_spectrogram_spec(spec)
+    fig = go.Figure()
+    if channel not in recording.channel_index_map or recording.sample_rate is None:
+        fig.update_layout(**_plotly_layout())
+        return fig
+
+    idx = recording.channel_index_map[channel]
+    signal = np.asarray(recording.values[:, idx]).squeeze()
+    computed = _compute_spectrogram(signal, float(recording.sample_rate), spec=options)
+    if computed is None:
+        fig.update_layout(**_plotly_layout())
+        return fig
+
+    frequencies, times, power_db = computed
+    fig.add_trace(
+        go.Heatmap(
+            x=times / 3600.0,
+            y=frequencies,
+            z=power_db,
+            colorscale="RdBu_r",
+            # Same placement as sleep legends: y=1.08, tight above the plot.
+            colorbar={
+                "title": {"text": "dB", "side": "right", "font": {"size": 12}},
+                "orientation": "h",
+                "thickness": 12,
+                "len": 0.4,
+                "x": 0.0,
+                "xanchor": "left",
+                "y": 1.08,
+                "yanchor": "bottom",
+                "ticklabelposition": "outside top",
+                "tickfont": {"size": 11},
+                "outlinewidth": 0,
+                "xpad": 0,
+                "ypad": 0,
+                "bgcolor": "rgba(255,255,255,0)",
+            },
+            hovertemplate="t=%{x:.3f} h<br>f=%{y:.1f} Hz<br>%{z:.1f} dB<extra></extra>",
+        )
+    )
+    x_range = [0.0, duration_h] if duration_h and duration_h > 0 else None
+    layout = _plotly_layout(height=360)
+    layout["margin"] = {**layout["margin"], "t": 56}
+    fig.update_layout(
+        **layout,
+        yaxis_title="Hz",
+        yaxis_range=[options.min_frequency_hz, options.max_frequency_hz],
+        xaxis_range=x_range,
+    )
+    return fig
+
+
+def plotly_artifact_timeline(
+    usability_scores: object,
+    model_key: str,
+    *,
+    t0_ns: float | None = None,
+    duration_h: float | None = None,
+) -> object:
+    """Interactive artifact label step plot."""
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    channel_names = list(usability_scores.channel_names)
+    n = max(1, len(channel_names))
+    fig = make_subplots(rows=n, cols=1, shared_xaxes=True, vertical_spacing=0.04)
+    origin = float(usability_scores.timestamps[0] if t0_ns is None else t0_ns)
+    art_times = _time_axis_hours(usability_scores.timestamps, t0_ns=origin)
+    label_map = _usability_label_map(model_key)
+
+    for row, channel in enumerate(channel_names, start=1):
+        col = row - 1
+        labels = usability_scores.values[:, col].astype(int)
+        fig.add_trace(
+            go.Scattergl(
+                x=art_times,
+                y=labels,
+                mode="lines",
+                name=str(channel),
+                line={"shape": "hv", "width": 1.4, "color": "steelblue"},
+            ),
+            row=row,
+            col=1,
+        )
+        tickvals = sorted(label_map)
+        fig.update_yaxes(
+            title_text=str(channel),
+            tickmode="array",
+            tickvals=tickvals,
+            ticktext=[label_map[i] for i in tickvals],
+            row=row,
+            col=1,
         )
 
-    for channel in config.spectrogram_channels:
-        plots[f"spectrogram_{channel}"] = plot_spectrogram(
-            result.recording,
-            channel,
-            t0_ns=t0_ns,
-            duration_h=duration_h,
+    if duration_h is not None and duration_h > 0:
+        fig.update_xaxes(range=[0.0, duration_h])
+    fig.update_layout(
+        **_plotly_layout(height=max(260, 140 * n)),
+        showlegend=False,
+    )
+    fig.update_xaxes(title_text="Time (h)", row=n, col=1)
+    return fig
+
+
+def plotly_sleep_scoring(
+    hypnodensity: object,
+    hypnogram: object,
+    *,
+    t0_ns: float | None = None,
+    duration_h: float | None = None,
+) -> object:
+    """Interactive hypnodensity + hypnogram."""
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        row_heights=[0.58, 0.42],
+        vertical_spacing=0.06,
+    )
+    origin = float(hypnodensity.timestamps[0] if t0_ns is None else t0_ns)
+    times_h = _time_axis_hours(hypnodensity.timestamps, t0_ns=origin)
+    probs = np.asarray(hypnodensity.values, dtype=np.float64)
+    stage_names = [str(name) for name in hypnodensity.channel_names]
+    if times_h.size and probs.size:
+        order = _density_column_order(stage_names)
+        name_to_idx = {name: idx for idx, name in enumerate(stage_names)}
+        stack = probs[:, [name_to_idx[name] for name in order]]
+        row_sums = np.clip(stack.sum(axis=1, keepdims=True), 1e-8, None)
+        stack = stack / row_sums
+        cum = np.zeros(stack.shape[0], dtype=np.float64)
+        for i, name in enumerate(order):
+            upper = cum + stack[:, i]
+            fig.add_trace(
+                go.Scatter(
+                    x=np.concatenate([times_h, times_h[::-1]]),
+                    y=np.concatenate([upper, cum[::-1]]),
+                    fill="toself",
+                    name=name,
+                    line={"width": 0},
+                    fillcolor=_stage_color(name),
+                    hoverinfo="skip",
+                ),
+                row=1,
+                col=1,
+            )
+            cum = upper
+
+    labels = [str(label) for label in hypnogram.labels]
+    if labels:
+        y_map = _stage_y_map(labels)
+        epoch_h = hypnogram.period_length / NS_PER_HOUR
+        onset_h = (float(hypnogram.onset) - origin) / NS_PER_HOUR
+        times = onset_h + np.arange(len(labels), dtype=np.float64) * epoch_h
+        ys = [y_map[label] for label in labels]
+        fig.add_trace(
+            go.Scattergl(
+                x=times,
+                y=ys,
+                mode="lines",
+                name="Hypnogram",
+                line={"shape": "hv", "width": 1.5, "color": "#222222"},
+                showlegend=False,
+            ),
+            row=2,
+            col=1,
+        )
+        fig.update_yaxes(
+            tickmode="array",
+            tickvals=list(y_map.values()),
+            ticktext=list(y_map.keys()),
+            autorange="reversed",
+            row=2,
+            col=1,
         )
 
-    if result.usability_scores is not None:
-        plots["artifacts"] = plot_artifact_timeline(
-            result.usability_scores,
-            config.usability_model,
-            t0_ns=t0_ns,
-            duration_h=duration_h,
-        )
+    if duration_h is not None and duration_h > 0:
+        fig.update_xaxes(range=[0.0, duration_h])
+    fig.update_layout(
+        **_plotly_layout(height=520),
+        legend={"orientation": "h", "y": 1.08, "x": 0},
+    )
+    fig.update_yaxes(title_text="Probability", range=[0, 1], row=1, col=1)
+    fig.update_xaxes(title_text="Time (h)", row=2, col=1)
+    return fig
 
-    if result.hypnodensity is not None and result.hypnogram is not None:
-        plots["sleep_scoring"] = plot_sleep_scoring(
-            result.hypnodensity,
-            result.hypnogram,
-            t0_ns=t0_ns,
-            duration_h=duration_h,
-            usability_scores=result.usability_scores,
-        )
 
-    if (
-        result.edge_start is not None
-        and result.edge_end is not None
-        and config.eye_left is not None
-        and config.eye_right is not None
+def _plotly_eye_legend() -> dict:
+    """Match sleep / spectrogram: horizontal legend tight above the plot."""
+    return {"orientation": "h", "y": 1.08, "x": 0}
+
+
+def _plotly_add_eye_window(
+    fig: object,
+    edge: object,
+    *,
+    row: int,
+    left_channel: str,
+    right_channel: str,
+    legend: bool,
+    name_suffix: str = "",
+) -> None:
+    import plotly.graph_objects as go
+
+    raw_window = edge.window
+    window = _edge_plot_window(edge)
+    if window.sample_rate is None or window.n_samples == 0:
+        return
+    origin_ns = float(raw_window.timestamps[0])
+    times_s = (window.timestamps.astype(np.float64) - origin_ns) / 1e9
+    for channel, color in (
+        (left_channel, "#2563eb"),
+        (right_channel, "#ea580c"),
     ):
-        plots["eye_movements"] = plot_eye_movements(
-            result.edge_start,
-            result.edge_end,
-            left_channel=config.eye_left,
-            right_channel=config.eye_right,
+        if channel not in window.channel_index_map:
+            continue
+        idx = window.channel_index_map[channel]
+        signal = np.asarray(window.values[:, idx]).squeeze()
+        t_plot, y_plot = _downsample_series(times_s, signal, max_points=20_000)
+        name = f"{channel}{name_suffix}" if name_suffix else channel
+        fig.add_trace(
+            go.Scattergl(
+                x=t_plot,
+                y=y_plot,
+                mode="lines",
+                name=name,
+                line={"width": 0.8, "color": color},
+                showlegend=legend,
+            ),
+            row=row,
+            col=1,
         )
+    matched_labeled = False
+    for event in getattr(edge, "sequences", []) or []:
+        start_s = (event.onset - int(raw_window.timestamps[0])) / 1e9
+        end_s = start_s + event.duration / 1e9
+        fig.add_vrect(
+            x0=start_s,
+            x1=end_s,
+            fillcolor="rgba(220,38,38,0.22)",
+            line_width=0,
+            row=row,
+            col=1,
+        )
+        if legend and not matched_labeled:
+            fig.add_trace(
+                go.Scatter(
+                    x=[None],
+                    y=[None],
+                    mode="markers",
+                    name="Matched",
+                    marker={"color": "rgba(220,38,38,0.55)", "size": 10, "symbol": "square"},
+                    showlegend=True,
+                ),
+                row=row,
+                col=1,
+            )
+            matched_labeled = True
+    fig.update_xaxes(title_text="Time (s)", row=row, col=1)
+    fig.update_yaxes(title_text="µV", row=row, col=1)
 
+
+def plotly_eye_movement_window(
+    edge: object,
+    *,
+    left_channel: str,
+    right_channel: str,
+    title: str = "Selected window",
+) -> object:
+    """Interactive selected-window eye-movement plot with highlighted detections."""
+    from plotly.subplots import make_subplots
+
+    fig = make_subplots(rows=1, cols=1, subplot_titles=(title,))
+    _plotly_add_eye_window(
+        fig,
+        edge,
+        row=1,
+        left_channel=left_channel,
+        right_channel=right_channel,
+        legend=True,
+    )
+    layout = _plotly_layout(x_title="", height=360)
+    layout["margin"] = {**layout["margin"], "t": 56}
+    fig.update_layout(**layout, legend=_plotly_eye_legend())
+    return fig
+
+
+def plotly_eye_movement_detail(
+    edge: EdgeEyeMovementResult,
+    event_index: int,
+    *,
+    left_channel: str,
+    right_channel: str,
+) -> object:
+    """Full-rate zoom around one matched eye-movement sequence."""
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    event = edge.sequences[event_index]
+    label = str(event.label) if event.label is not None else "?"
+    window_start_ns = int(edge.window.timestamps[0]) if edge.window.n_samples else 0
+    onset_s = (event.onset - window_start_ns) / 1e9
+    end_s = onset_s + event.duration / 1e9
+    duration_ms = event.duration / 1e6
+    title = f"#{event_index + 1}  {label}  ·  @{onset_s:.2f}s · {duration_ms:.0f} ms"
+    fig = make_subplots(rows=1, cols=1, subplot_titles=(title,))
+
+    signals = _edge_channel_signals(edge, left_channel, right_channel)
+    if signals is None:
+        layout = _plotly_layout(x_title="Time (s)", height=320)
+        layout["margin"] = {**layout["margin"], "t": 56}
+        fig.update_layout(**layout)
+        return fig
+
+    times_s, left, right = signals
+    window_duration_s = edge.window.duration.total_seconds()
+    x0, x1 = _zoom_limits_for_event(event, window_start_ns, window_duration_s)
+    mask = (times_s >= x0) & (times_s <= x1)
+
+    for signal, channel, color in (
+        (left[mask], left_channel, "#2563eb"),
+        (right[mask], right_channel, "#ea580c"),
+    ):
+        fig.add_trace(
+            go.Scattergl(
+                x=times_s[mask],
+                y=signal,
+                mode="lines",
+                name=channel,
+                line={"width": 1.2, "color": color},
+            ),
+            row=1,
+            col=1,
+        )
+    fig.add_vrect(
+        x0=onset_s,
+        x1=end_s,
+        fillcolor="rgba(220,38,38,0.16)",
+        line_width=0,
+        row=1,
+        col=1,
+    )
+    fig.add_vline(x=onset_s, line={"color": MATCH_HIGHLIGHT_COLOR, "width": 1.2}, row=1, col=1)
+    fig.add_vline(
+        x=end_s,
+        line={"color": MATCH_HIGHLIGHT_COLOR, "width": 1.0, "dash": "dash"},
+        row=1,
+        col=1,
+    )
+    fig.update_xaxes(title_text="Time (s)", range=[x0, x1], row=1, col=1)
+    fig.update_yaxes(title_text="µV", row=1, col=1)
+    layout = _plotly_layout(x_title="", height=320)
+    layout["margin"] = {**layout["margin"], "t": 56}
+    fig.update_layout(**layout, legend=_plotly_eye_legend())
+    return fig
+
+
+def plotly_eye_movements(
+    start: object,
+    end: object,
+    *,
+    left_channel: str,
+    right_channel: str,
+) -> object:
+    """Interactive dual-window eye-movement overview (start/end of recording)."""
+    from plotly.subplots import make_subplots
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=False,
+        subplot_titles=("Start of recording", "End of recording"),
+        vertical_spacing=0.14,
+    )
+    _plotly_add_eye_window(
+        fig,
+        start,
+        row=1,
+        left_channel=left_channel,
+        right_channel=right_channel,
+        legend=True,
+    )
+    _plotly_add_eye_window(
+        fig,
+        end,
+        row=2,
+        left_channel=left_channel,
+        right_channel=right_channel,
+        legend=False,
+        name_suffix=" (end)",
+    )
+    layout = _plotly_layout(x_title="", height=520)
+    layout["margin"] = {**layout["margin"], "t": 56}
+    fig.update_layout(**layout, legend=_plotly_eye_legend())
+    return fig
+
+
+def build_plotly_plots(result: AnalysisResult) -> dict[str, object]:
+    """Build interactive Plotly figures for the Streamlit UI.
+
+    Uses the same per-view time span rules as :func:`build_plots`.
+    """
+    plots: dict[str, object] = {}
+    for view_id, view_result in result.views.items():
+        view = view_result.view
+        t0_ns, duration_h = _view_plot_time_span(view_result, result.recording)
+        if view.kind == "raw" and view_result.recording_slice is not None:
+            plots[view_id] = plotly_raw_traces(
+                view_result.recording_slice,
+                list(view.channels),
+                t0_ns=t0_ns,
+                duration_h=duration_h,
+            )
+        elif view.kind == "spectrogram" and view_result.recording_slice is not None:
+            for channel in view.channels:
+                plots[f"{view_id}_{channel}"] = plotly_spectrogram(
+                    view_result.recording_slice,
+                    channel,
+                    duration_h=duration_h,
+                    spec=view.spectrogram,
+                )
+        elif view.kind == "artifacts" and view_result.usability_scores is not None:
+            plots[view_id] = plotly_artifact_timeline(
+                view_result.usability_scores,
+                view.usability_model or "lite",
+                t0_ns=t0_ns,
+                duration_h=duration_h,
+            )
+        elif (
+            view.kind == "sleep"
+            and view_result.hypnodensity is not None
+            and view_result.hypnogram is not None
+        ):
+            plots[view_id] = plotly_sleep_scoring(
+                view_result.hypnodensity,
+                view_result.hypnogram,
+                t0_ns=t0_ns,
+                duration_h=duration_h,
+            )
+        elif view.kind == "eye_movement" and view_result.eye_movements:
+            edges = {e.edge: e for e in view_result.eye_movements}
+            left = view.channels[0]
+            right = view.channels[1] if len(view.channels) > 1 else view.channels[0]
+            if "start" in edges and "end" in edges:
+                plots[view_id] = plotly_eye_movements(
+                    edges["start"],
+                    edges["end"],
+                    left_channel=left,
+                    right_channel=right,
+                )
+            else:
+                plots[view_id] = plotly_eye_movement_window(
+                    view_result.eye_movements[0],
+                    left_channel=left,
+                    right_channel=right,
+                    title="Selected window",
+                )
     return plots
