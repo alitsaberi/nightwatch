@@ -37,7 +37,14 @@ from nightwatch.config import (
 from nightwatch.load import LoadedRecording, RecordingInfo, inspect_recording, load_recording
 from nightwatch.metrics import compute_metrics
 from nightwatch.pipeline import AnalysisResult, EdgeEyeMovementResult, get_cached_model_path, run_analysis
-from nightwatch.plots import build_plotly_plots, build_plots, plotly_eye_movement_detail
+from nightwatch.plots import (
+    build_plotly_plots,
+    build_plots,
+    parse_plotly_box_x_range,
+    plotly_eye_movement_detail,
+    plotly_eye_movement_window,
+    plotly_raw_traces,
+)
 from nightwatch.report import plot_display_order, plot_title, render
 
 UsabilityModel = Literal["lite", "lite_binary"]
@@ -585,11 +592,130 @@ def _view_plot_heading(key: str, view: ViewSpec) -> str:
     return plot_title(key)
 
 
+def _plot_x_ranges() -> dict[str, tuple[float, float]]:
+    return st.session_state.setdefault("plot_x_range", {})
+
+
+def _plot_zoom_generation(plot_key: str) -> int:
+    gens: dict[str, int] = st.session_state.setdefault("plot_zoom_gen", {})
+    return int(gens.get(plot_key, 0))
+
+
+def _bump_plot_zoom_generation(plot_key: str) -> None:
+    gens: dict[str, int] = st.session_state.setdefault("plot_zoom_gen", {})
+    gens[plot_key] = int(gens.get(plot_key, 0)) + 1
+
+
+def _apply_plotly_zoom_selection(plot_key: str, event: object) -> None:
+    """Persist a box-selected x-range so the next render can reload at full rate."""
+    x_range = parse_plotly_box_x_range(event)
+    if x_range is None:
+        return
+    if abs(x_range[1] - x_range[0]) <= 0.0:
+        return
+    ranges = _plot_x_ranges()
+    previous = ranges.get(plot_key)
+    if previous is not None and previous == x_range:
+        return
+    ranges[plot_key] = x_range
+    # Remount the chart so the previous box selection does not immediately re-fire.
+    _bump_plot_zoom_generation(plot_key)
+    st.rerun()
+
+
+def _render_zoomable_plotly(
+    *,
+    plot_key: str,
+    title: str,
+    fig: object,
+) -> None:
+    """Render a Plotly figure that reloads denser data after box-select zoom."""
+    st.markdown(f"**{title}**")
+    ranges = _plot_x_ranges()
+    zoomed = plot_key in ranges
+    if zoomed:
+        x0, x1 = ranges[plot_key]
+        cols = st.columns([4, 1])
+        cols[0].caption(f"Full-rate window: {x0:.4g} → {x1:.4g}")
+        if cols[1].button("Reset", key=f"plot_zoom_reset_{plot_key}", width="stretch"):
+            ranges.pop(plot_key, None)
+            _bump_plot_zoom_generation(plot_key)
+            st.rerun()
+    else:
+        st.caption("Box-select a time range to reload at full sample rate.")
+
+    if hasattr(fig, "update_layout"):
+        fig.update_layout(title={"text": ""}, dragmode="select")
+    event = st.plotly_chart(
+        fig,
+        width="stretch",
+        key=f"plotly_{plot_key}_{_plot_zoom_generation(plot_key)}",
+        on_select="rerun",
+        selection_mode="box",
+        # Prefer box-select reload over client-only drag-zoom (which stays downsampled).
+        config={
+            "displayModeBar": True,
+            "modeBarButtonsToRemove": ["zoom2d", "zoomIn2d", "zoomOut2d", "autoScale2d"],
+        },
+    )
+    _apply_plotly_zoom_selection(plot_key, event)
+
+
+def _raw_plotly_for_zoom(
+    view: ViewSpec,
+    view_result: object,
+    *,
+    plot_key: str,
+    recording: object,
+) -> object:
+    x_range = _plot_x_ranges().get(plot_key)
+    slice_ts = getattr(view_result, "recording_slice", None)
+    if slice_ts is None:
+        return None
+    # Match build_plotly_plots: full windows share the recording axis; others fit the slice.
+    if view.window.mode == "full" and getattr(recording, "n_samples", 0):
+        t0_ns = int(recording.timestamps[0])
+        duration_h = float(recording.duration.total_seconds()) / 3600.0
+    else:
+        t0_ns = int(slice_ts.timestamps[0])
+        duration_h = float(slice_ts.duration.total_seconds()) / 3600.0
+    return plotly_raw_traces(
+        slice_ts,
+        list(view.channels),
+        t0_ns=t0_ns,
+        duration_h=duration_h,
+        x_range=x_range,
+    )
+
+
+def _eye_plotly_for_zoom(
+    view: ViewSpec,
+    view_result: object,
+    *,
+    plot_key: str,
+) -> object | None:
+    edges = list(getattr(view_result, "eye_movements", []) or [])
+    if len(edges) != 1:
+        # Dual start/end overviews keep the prebuilt figure; use View for detail.
+        return None
+    left = view.channels[0]
+    right = view.channels[1] if len(view.channels) > 1 else view.channels[0]
+    return plotly_eye_movement_window(
+        edges[0],
+        left_channel=left,
+        right_channel=right,
+        title="Selected window",
+        x_range=_plot_x_ranges().get(plot_key),
+    )
+
+
 def _render_plots(
     plots: dict[str, Any],
     *,
     heading: str | None = "Plots",
     view: ViewSpec | None = None,
+    view_result: object | None = None,
+    recording: object | None = None,
 ) -> None:
     if not plots:
         return
@@ -598,14 +724,29 @@ def _render_plots(
     for key in plot_display_order(plots):
         fig = plots[key]
         title = _view_plot_heading(key, view) if view is not None else plot_title(key)
-        st.markdown(f"**{title}**")
         if isinstance(fig, plt.Figure):
+            st.markdown(f"**{title}**")
             st.pyplot(fig, width="stretch")
-        else:
-            # Avoid Plotly rendering the literal string "undefined" when title was cleared.
-            if hasattr(fig, "update_layout"):
-                fig.update_layout(title={"text": ""})
-            st.plotly_chart(fig, width="stretch")
+            continue
+
+        zoomable_fig = None
+        if view is not None and view_result is not None:
+            if view.kind == "raw" and recording is not None and key == view.id:
+                zoomable_fig = _raw_plotly_for_zoom(
+                    view, view_result, plot_key=key, recording=recording
+                )
+            elif view.kind == "eye_movement" and key == view.id:
+                zoomable_fig = _eye_plotly_for_zoom(view, view_result, plot_key=key)
+
+        if zoomable_fig is not None:
+            _render_zoomable_plotly(plot_key=key, title=title, fig=zoomable_fig)
+            continue
+
+        st.markdown(f"**{title}**")
+        # Avoid Plotly rendering the literal string "undefined" when title was cleared.
+        if hasattr(fig, "update_layout"):
+            fig.update_layout(title={"text": ""})
+        st.plotly_chart(fig, width="stretch", key=f"plotly_{key}")
 
 
 def _plots_for_view(plots: dict[str, Any], view_id: str) -> dict[str, Any]:
@@ -687,6 +828,8 @@ def _clear_analysis_state() -> None:
     st.session_state.pop("analysis_html", None)
     st.session_state.pop("analysis_error", None)
     st.session_state.pop("eye_focus", None)
+    st.session_state.pop("plot_x_range", None)
+    st.session_state.pop("plot_zoom_gen", None)
 
 
 def _parse_draft_views(drafts: list[dict[str, Any]]) -> list[ViewSpec]:
@@ -1760,7 +1903,15 @@ if loaded is not None:
 
             view_plots = _plots_for_view(plots, view_id)
             if view_plots:
-                _render_plots(view_plots, heading=None, view=view)
+                _render_plots(
+                    view_plots,
+                    heading=None,
+                    view=view,
+                    view_result=view_result,
+                    recording=(
+                        analysis_result.recording if analysis_result is not None else None
+                    ),
+                )
 elif info is not None:
     _render_recording_section(_recording_summary_from_info(info))
     st.info(
