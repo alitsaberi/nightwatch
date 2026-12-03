@@ -12,32 +12,41 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from matplotlib.figure import Figure
 
 PLOT_TITLES: dict[str, str] = {
+    "raw": "Raw traces",
     "raw_traces": "Raw traces",
     "artifacts": "Artifacts",
+    "sleep": "Sleep scoring",
     "sleep_scoring": "Sleep scoring",
+    "eye_movement": "Eye movements",
     "eye_movements": "Eye movements",
 }
 
 PLOT_ORDER: tuple[str, ...] = (
+    "raw",
     "raw_traces",
     "artifacts",
+    "sleep",
     "sleep_scoring",
+    "eye_movement",
     "eye_movements",
 )
 
 
 def plot_display_order(plots: dict[str, Figure]) -> list[str]:
-    """Return plot keys: fixed views first, then spectrograms, then extras."""
+    """Return plot keys: known views first, then spectrograms, then extras."""
     ordered = [key for key in PLOT_ORDER if key in plots]
-    spectrogram_keys = sorted(key for key in plots if key.startswith("spectrogram_"))
+    spectrogram_keys = sorted(
+        key for key in plots if "spectrogram" in key and key not in ordered
+    )
     extras = [
         key
         for key in plots
         if key not in ordered and key not in spectrogram_keys
     ]
-    # Insert spectrograms after raw traces when present.
-    if "raw_traces" in ordered:
-        idx = ordered.index("raw_traces") + 1
+    # Insert spectrograms after raw when present.
+    raw_key = next((k for k in ("raw", "raw_traces") if k in ordered), None)
+    if raw_key is not None:
+        idx = ordered.index(raw_key) + 1
         ordered = ordered[:idx] + spectrogram_keys + ordered[idx:]
     else:
         ordered = spectrogram_keys + ordered
@@ -48,8 +57,8 @@ def plot_title(key: str) -> str:
     """Human-readable title for a plot key."""
     if key in PLOT_TITLES:
         return PLOT_TITLES[key]
-    if key.startswith("spectrogram_"):
-        channel = key.removeprefix("spectrogram_")
+    if "spectrogram_" in key:
+        channel = key.split("spectrogram_", 1)[-1]
         return f"Spectrogram — {channel}"
     return key.replace("_", " ").title()
 
