@@ -103,17 +103,14 @@
 
   {% if em %}
   <section class="section">
-    <h2>Eye movements (edge windows)</h2>
-    <p>Edge window length: {{ em.edge_minutes | fmt(1) }} min (start and end)</p>
-    <p>Channels: <code>{{ em.left }}</code> / <code>{{ em.right }}</code></p>
-    <p>Sequence pattern: <code>{{ em.pattern }}</code></p>
+    <h2>Eye movements</h2>
 
     {% if not em.has_matches %}
-    <p>No matching eye-movement sequences in either edge window.</p>
-    {% else %}
-    {% for edge_name, edge_label in [("start", "First edge window"), ("end", "Last edge window")] %}
+    <p>No matching eye-movement sequences in the selected window.</p>
+    {% elif em.start is defined and em.end is defined %}
+    {% for edge_name, edge_label in [("start", "Start of recording"), ("end", "End of recording")] %}
     {% set edge = em[edge_name] %}
-    {% if edge.has_matches %}
+    {% if edge and edge.has_matches %}
     <h3>{{ edge_label }}</h3>
     <table>
       <tbody>
@@ -122,7 +119,30 @@
       </tbody>
     </table>
 
-    {% if edge.sequence_label_histogram %}
+    {% if em.label_table and edge.sequence_label_histogram %}
+    <h4>Sequence labels</h4>
+    <table>
+      <thead><tr><th>Label</th><th>Count</th></tr></thead>
+      <tbody>
+        {% for label, count in edge.sequence_label_histogram.items() %}
+        <tr><td>{{ label }}</td><td>{{ count }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+    {% endif %}
+    {% endfor %}
+    {% else %}
+    {% for edge in em.windows %}
+    {% if edge.has_matches %}
+    <h3>Selected window</h3>
+    <table>
+      <tbody>
+        <tr><th>Window duration</th><td>{{ edge.duration_hms }}</td></tr>
+        <tr><th>Matched sequences</th><td>{{ edge.sequence_count }}</td></tr>
+      </tbody>
+    </table>
+    {% if em.label_table and edge.sequence_label_histogram %}
     <h4>Sequence labels</h4>
     <table>
       <thead><tr><th>Label</th><th>Count</th></tr></thead>

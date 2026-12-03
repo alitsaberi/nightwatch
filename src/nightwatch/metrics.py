@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from nightwatch.pipeline import AnalysisResult, EdgeEyeMovementResult
+from nightwatch.pipeline import AnalysisResult, EdgeEyeMovementResult, ViewResult
 
 USABILITY_LABELS_MULTICLASS: dict[int, str] = {
     0: "Good",
@@ -132,12 +132,13 @@ def _compute_sleep_metrics(hypnogram: Any) -> dict[str, Any]:
     }
 
 
-def _compute_artifact_metrics(result: AnalysisResult) -> dict[str, Any] | None:
-    if result.usability_scores is None:
+def _compute_artifact_metrics(view_result: ViewResult) -> dict[str, Any] | None:
+    if view_result.usability_scores is None:
         return None
 
-    label_map = _usability_label_map(result.config.usability_model)
-    scores = result.usability_scores
+    model_key = view_result.view.usability_model or "lite"
+    label_map = _usability_label_map(model_key)
+    scores = view_result.usability_scores
     channels: dict[str, Any] = {}
     usable_pct: dict[str, float] = {}
 
@@ -146,17 +147,26 @@ def _compute_artifact_metrics(result: AnalysisResult) -> dict[str, Any] | None:
         channels[str(name)] = _label_percentages(column, label_map)
         usable_pct[str(name)] = 100.0 * np.mean(column == 0) if column.size else 0.0
 
-    samples_total = result.recording.n_samples
-    samples_to_keep = result.usability_samples_to_keep or 0
-    epoch_length = result.usability_epoch_length or 0
+    samples_to_keep = view_result.usability_samples_to_keep or 0
+    epoch_length = view_result.usability_epoch_length or 0
+    samples_total = (
+        view_result.recording_slice.n_samples if view_result.recording_slice is not None else 0
+    )
 
     return {
+        "id": view_result.view.id,
+        "label": view_result.view.label,
         "channels": channels,
         "usable_epoch_pct": usable_pct,
         "samples_to_keep": samples_to_keep,
         "samples_total": samples_total,
         "samples_to_keep_pct": (100.0 * samples_to_keep / samples_total if samples_total else 0.0),
-        "epoch_length_seconds": epoch_length / (result.recording.sample_rate or 1.0),
+        "epoch_length_seconds": epoch_length
+        / (
+            (view_result.recording_slice.sample_rate or 1.0)
+            if view_result.recording_slice is not None
+            else 1.0
+        ),
     }
 
 
@@ -172,26 +182,31 @@ def _event_label_histogram(events: list[Any]) -> dict[str, int]:
 def _compute_edge_eye_movement_metrics(edge: EdgeEyeMovementResult) -> dict[str, Any]:
     duration_seconds = edge.window.duration.total_seconds()
     sequence_count = len(edge.sequences)
+    window_start_ns = int(edge.window.timestamps[0]) if edge.window.n_samples else 0
+    sequences = [
+        {
+            "index": index,
+            "label": str(event.label) if event.label is not None else "?",
+            "onset_s": (event.onset - window_start_ns) / 1e9,
+            "duration_s": event.duration / 1e9,
+            "duration_ms": event.duration / 1e6,
+        }
+        for index, event in enumerate(edge.sequences)
+    ]
 
     return {
+        "edge": edge.edge,
         "duration_seconds": duration_seconds,
         "duration_hms": _format_duration_hms(duration_seconds),
         "has_matches": sequence_count > 0,
         "sequence_count": sequence_count,
         "sequence_label_histogram": _event_label_histogram(edge.sequences),
+        "sequences": sequences,
     }
 
 
 def compute_metrics(result: AnalysisResult) -> dict[str, Any]:
-    """Compute report metrics from an analysis result.
-
-    Args:
-        result: Completed pipeline output.
-
-    Returns:
-        Nested dict with recording summary and optional sleep / artifact /
-        eye-movement sections (omitted when that view was skipped).
-    """
+    """Compute report metrics from an analysis result."""
     recording = result.recording
     start_ns = int(recording.timestamps[0]) if recording.n_samples else 0
     end_ns = int(recording.timestamps[-1]) if recording.n_samples else start_ns
@@ -208,26 +223,58 @@ def compute_metrics(result: AnalysisResult) -> dict[str, Any]:
             "end": _ns_to_datetime(end_ns).isoformat(),
             "channels": list(result.raw_channel_names),
         },
+        "views": {},
     }
 
-    if result.hypnogram is not None:
-        metrics["sleep"] = _compute_sleep_metrics(result.hypnogram)
-
-    artifacts = _compute_artifact_metrics(result)
-    if artifacts is not None:
-        metrics["artifacts"] = artifacts
-
-    if result.edge_start is not None and result.edge_end is not None:
-        edge_start = _compute_edge_eye_movement_metrics(result.edge_start)
-        edge_end = _compute_edge_eye_movement_metrics(result.edge_end)
-        metrics["eye_movement"] = {
-            "edge_minutes": result.config.edge_minutes,
-            "pattern": result.config.eye_movement_pattern,
-            "left": result.config.eye_left,
-            "right": result.config.eye_right,
-            "has_matches": edge_start["has_matches"] or edge_end["has_matches"],
-            "start": edge_start,
-            "end": edge_end,
+    # Back-compat top-level keys for the first of each kind (older templates/tests).
+    for view_id, view_result in result.views.items():
+        kind = view_result.view.kind
+        entry: dict[str, Any] = {
+            "id": view_id,
+            "label": view_result.view.label,
+            "kind": kind,
+            "channels": list(view_result.view.channels),
+            "window": view_result.view.window.model_dump(),
         }
+
+        if kind == "sleep" and view_result.hypnogram is not None:
+            sleep = _compute_sleep_metrics(view_result.hypnogram)
+            entry["sleep_summary"] = bool(view_result.view.sleep_summary)
+            entry.update(sleep)
+            if view_result.view.sleep_summary and "sleep" not in metrics:
+                metrics["sleep"] = sleep
+
+        if kind == "artifacts":
+            artifacts = _compute_artifact_metrics(view_result)
+            if artifacts is not None:
+                entry.update(artifacts)
+                if "artifacts" not in metrics:
+                    metrics["artifacts"] = artifacts
+
+        if kind == "eye_movement" and view_result.eye_movements:
+            windows = [_compute_edge_eye_movement_metrics(e) for e in view_result.eye_movements]
+            window = view_result.view.window
+            em = {
+                "pattern": view_result.view.eye_pattern,
+                "left": view_result.view.channels[0] if view_result.view.channels else None,
+                "right": view_result.view.channels[1] if len(view_result.view.channels) > 1 else None,
+                "has_matches": any(w["has_matches"] for w in windows),
+                "windows": windows,
+                "window_mode": window.mode,
+                "label_table": bool(view_result.view.eye_label_table),
+                # Always present for templates; None unless edges mode.
+                "edge_minutes": window.edge_minutes if window.mode == "edges" else None,
+            }
+            # Preserve start/end keys when edges mode was used.
+            for window_metrics in windows:
+                if window_metrics.get("edge") == "start":
+                    em["start"] = window_metrics
+                elif window_metrics.get("edge") == "end":
+                    em["end"] = window_metrics
+            entry.update(em)
+            if "eye_movement" not in metrics:
+                metrics["eye_movement"] = em
+
+        metrics["views"][view_id] = entry
 
     return metrics
