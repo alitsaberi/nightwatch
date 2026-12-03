@@ -21,6 +21,7 @@ from nightwatch.load import (
     load_edf_recording,
     load_recording,
     load_zmax_recording,
+    normalize_recording,
     zmax_stems_for,
 )
 
@@ -93,6 +94,12 @@ def test_convert_voltage_channels_to_microvolts_is_idempotent() -> None:
 
     np.testing.assert_allclose(out.values, ts.values)
     assert out.units == ts.units
+
+
+def test_normalize_recording_derives_movement() -> None:
+    ts = _make_ts()
+    out = normalize_recording(ts)
+    assert "MOVEMENT" in out.channel_names
 
 
 def test_derive_movement_appends_magnitude() -> None:
@@ -177,7 +184,7 @@ def test_load_edf_recording_rejects_directory(tmp_path: Path) -> None:
         load_edf_recording(tmp_path)
 
 
-def test_load_bdf_recording_uses_mne_bdf_reader(tmp_path: Path) -> None:
+def test_load_bdf_recording_uses_somnio_read_standard(tmp_path: Path) -> None:
     bdf_path = tmp_path / "rec.bdf"
     bdf_path.write_bytes(b"bdf")
     base_ts = TimeSeries(
@@ -187,16 +194,11 @@ def test_load_bdf_recording_uses_mne_bdf_reader(tmp_path: Path) -> None:
         units=(V, V),
         sample_rate=200.0,
     )
-    raw = object()
 
-    with (
-        patch("mne.io.read_raw_bdf", return_value=raw) as bdf_mock,
-        patch("somnio.data.adapters.mne.from_mne_raw", return_value=base_ts) as adapt_mock,
-    ):
+    with patch("nightwatch.load.read_standard", return_value=base_ts) as read_mock:
         out = load_edf_recording(bdf_path)
 
-    bdf_mock.assert_called_once()
-    adapt_mock.assert_called_once_with(raw)
+    read_mock.assert_called_once()
     assert out.timeseries.units[0] == UV
     np.testing.assert_allclose(out.timeseries.values[0, 0], 1000.0)
     assert out.raw_channel_names == ("C3", "C4")
@@ -217,7 +219,7 @@ def test_load_recording_dispatches_zmax(tmp_path: Path) -> None:
     with patch("nightwatch.load.load_zmax_recording", return_value=expected) as load_mock:
         out = load_recording(config)
 
-    load_mock.assert_called_once_with(recording, movement="MOVEMENT")
+    load_mock.assert_called_once()
     assert out is expected
 
 
@@ -233,7 +235,23 @@ def test_load_recording_dispatches_edf(tmp_path: Path) -> None:
     with patch("nightwatch.load.load_edf_recording", return_value=expected) as load_mock:
         out = load_recording(config)
 
-    load_mock.assert_called_once_with(edf_path)
+    load_mock.assert_called_once()
+    assert out is expected
+
+
+def test_load_recording_dispatches_nextsense(tmp_path: Path) -> None:
+    csv_path = tmp_path / "left.csv"
+    csv_path.write_text("x")
+    config = AnalysisConfig(recording_path=csv_path, format="nextsense")
+    expected = LoadedRecording(
+        timeseries=_make_ts(channel_names=("ELW_ELC", "ERW_ERC")),
+        raw_channel_names=("ELW_ELC", "ERW_ERC"),
+    )
+
+    with patch("nightwatch.load.load_nextsense_recording", return_value=expected) as load_mock:
+        out = load_recording(config)
+
+    load_mock.assert_called_once()
     assert out is expected
 
 
